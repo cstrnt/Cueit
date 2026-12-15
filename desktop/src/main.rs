@@ -1,4 +1,5 @@
 use gpui_kit::{base::Disableable as _, prelude::FluentBuilder as _};
+mod neural_cues;
 mod playback;
 
 use cueit_core::{
@@ -12,6 +13,7 @@ use gpui_kit::{
     },
     *,
 };
+use neural_cues::{CueSource, NeuralCues};
 use playback::Transport;
 use std::{cell::Cell, path::Path, rc::Rc, sync::Arc, time::Duration};
 
@@ -36,6 +38,7 @@ struct Deck {
     player: Transport,
     playback_epoch: u64,
     analyze_on_import: bool,
+    use_neural_cues: bool,
     grid_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
 }
 
@@ -44,6 +47,7 @@ struct Entry {
     data: Option<TrackData>,
     peaks: Arc<Vec<(f32, f32)>>,
     error: Option<String>,
+    cue_source: CueSource,
 }
 
 fn title(path: &str) -> String {
@@ -100,6 +104,7 @@ impl Deck {
                             data: None,
                             peaks: Arc::default(),
                             error: None,
+                            cue_source: CueSource::Dsp,
                         });
                         added += 1;
                     }
@@ -181,15 +186,31 @@ impl Deck {
         self.busy = true;
         self.done = 0;
         self.total = paths.len();
-        self.notice = "Analyzing audio locally…".into();
+        let neural_requested = self.use_neural_cues;
+        self.notice = if neural_requested {
+            "Analyzing audio locally · Beat This cue timing…".into()
+        } else {
+            "Analyzing audio locally…".into()
+        };
         let worker = cx.background_executor().clone();
         cx.spawn(async move |this, cx| {
+            let neural = Arc::new(if neural_requested {
+                Some(worker.spawn(async { NeuralCues::prepare() }).await)
+            } else {
+                None
+            });
             for (index, path) in paths {
+                let neural = neural.clone();
                 let result = worker
                     .spawn(async move {
-                        batch::analyze_one(&path, true).map(|data| {
+                        batch::analyze_one(&path, true).map(|mut data| {
+                            let cue_source = match neural.as_ref() {
+                                Some(Ok(detector)) => detector.suggest(&mut data),
+                                Some(Err(error)) => CueSource::Fallback(error.clone()),
+                                None => CueSource::Dsp,
+                            };
                             let peaks = peak_bins(&data);
-                            (data, peaks)
+                            (data, peaks, cue_source)
                         })
                     })
                     .await;
@@ -197,7 +218,8 @@ impl Deck {
                     .update(cx, |deck, cx| {
                         let row = &mut deck.queue[index];
                         match result {
-                            Ok((data, peaks)) => {
+                            Ok((data, peaks, cue_source)) => {
+                                row.cue_source = cue_source;
                                 row.data = Some(data);
                                 row.peaks = peaks;
                                 row.error = None;
@@ -215,7 +237,16 @@ impl Deck {
             let _ = this.update(cx, |deck, cx| {
                 let ready = deck.queue.iter().filter(|row| row.data.is_some()).count();
                 let errors = deck.queue.iter().filter(|row| row.error.is_some()).count();
-                deck.notice = format!("{ready} analyzed · {errors} failed");
+                let fallback = deck
+                    .queue
+                    .iter()
+                    .filter(|row| matches!(row.cue_source, CueSource::Fallback(_)))
+                    .count();
+                deck.notice = if fallback > 0 {
+                    format!("{ready} analyzed · {errors} failed · {fallback} used DSP fallback")
+                } else {
+                    format!("{ready} analyzed · {errors} failed")
+                };
                 deck.busy = false;
                 deck.total = 0;
                 cx.notify();
@@ -804,6 +835,14 @@ impl Render for Deck {
                         .items_center()
                         .gap_3()
                         .child(label("HOT CUES"))
+                        .when(current_data.is_some(), |row| {
+                            row.child(label(
+                                current
+                                    .expect("analyzed track has a queue row")
+                                    .cue_source
+                                    .label(),
+                            ))
+                        })
                         .child(
                             div()
                                 .text_color(rgb(AMBER))
@@ -818,6 +857,33 @@ impl Render for Deck {
                         .on_click(cx.listener(|deck, _, _, cx| deck.add_cue(cx))),
                 ),
         );
+        if let Some(Entry {
+            cue_source: CueSource::Fallback(error),
+            ..
+        }) = current
+        {
+            cue_panel = cue_panel.child(
+                div()
+                    .text_size(px(11.))
+                    .text_color(rgb(AMBER))
+                    .child(format!("Kept the DSP suggestions: {error}")),
+            );
+        }
+        cue_panel = cue_panel.child(div().flex().gap_3().items_center()
+            .child(Button::new("neural-cues").outline().label(if self.use_neural_cues {
+                "Beat This! on"
+            } else {
+                "Beat This! off"
+            }).disabled(blocked).on_click(cx.listener(|deck, _, _, cx| {
+                deck.use_neural_cues = !deck.use_neural_cues;
+                deck.notice = if deck.use_neural_cues {
+                    "Experimental Beat This timing for new analyses only; existing cues are unchanged.".into()
+                } else {
+                    "DSP timing for new analyses; existing cues are unchanged.".into()
+                };
+                cx.notify();
+            })))
+            .child(div().text_size(px(11.)).text_color(rgb(DULL)).child("Experimental · new analyses only · local CPU")));
         if cues.is_empty() {
             let error = current.and_then(|row| row.error.as_deref());
             cue_panel = cue_panel.child(
@@ -935,11 +1001,14 @@ fn main() {
     let mut tracks = Vec::new();
     let mut analyze_on_import = false;
     let mut positional = false;
+    let mut use_neural_cues = false;
     for arg in std::env::args().skip(1) {
         if !positional && arg == "--" {
             positional = true;
         } else if !positional && arg == "--analyze-on-open" {
             analyze_on_import = true;
+        } else if !positional && arg == "--neural-cues" {
+            use_neural_cues = true;
         } else {
             tracks.push(arg);
         }
@@ -970,6 +1039,7 @@ fn main() {
                 cx.new(move |cx| {
                     let mut deck = Deck {
                         analyze_on_import: analyze_on_import && !tracks.is_empty(),
+                        use_neural_cues,
                         ..Default::default()
                     };
                     if !tracks.is_empty() {

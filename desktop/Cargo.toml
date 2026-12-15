@@ -9,3 +9,5 @@ edition = "2024"
 [dependencies]
 gpui-kit = "=1.0.0"
 cueit-core = { path = "../crates/cueit-core", default-features = false, features = ["native-audio"] }
+sha2 = "=0.11.3"
+tempfile = "=3.27.0"
