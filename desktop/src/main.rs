@@ -986,7 +986,7 @@ fn main() {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{TrackData, peak_bins, timer};
     use cueit_core::types::AnalysisResult;
 
     #[test]
