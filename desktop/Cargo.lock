@@ -1197,6 +1197,9 @@ version = "0.1.0"
 dependencies = [
  "cueit-core",
  "gpui-kit",
+ "serde",
+ "serde_json",
+ "tempfile",
 ]
 
 [[package]]
