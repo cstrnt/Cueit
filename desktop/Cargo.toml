@@ -1,0 +1,11 @@
+[workspace]
+
+[package]
+name = "cueit-gpui"
+version = "0.1.0"
+license = "MIT"
+edition = "2024"
+
+[dependencies]
+gpui-kit = "=1.0.0"
+cueit-core = { path = "../crates/cueit-core", default-features = false, features = ["native-audio"] }

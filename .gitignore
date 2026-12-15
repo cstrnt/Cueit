@@ -40,3 +40,5 @@ web/pkg/
 # wasm web build artifacts
 frontend/src/wasm/
 /web/
+
+/desktop/target/

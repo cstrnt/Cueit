@@ -169,3 +169,22 @@ Both write `cueit-engine-dj.xml` with a **CueIt for Engine DJ** playlist, up to 
 In Engine DJ Desktop, go to **Settings → Library**, enable **rekordbox**, and set **Cue/Loop Type** to **Hot Cues/Loops**. In the rekordbox collection pane, click **Update Rekordbox Library**, select the exported XML, then click **Import** next to **CueIt for Engine DJ**. Use Engine DJ's Sync Manager to export it to your device. See [Engine DJ's import instructions](https://support.enginedj.com/support/solutions/articles/69000798942-importieren-einer-rekordbox-sammlung-in-engine-dj-playlists-hot-cues-loops-beat-grid-).
 
 This uses Engine DJ's rekordbox XML importer; it does not edit your Engine database or audio files or produce a ready-to-play USB. Keep the referenced files at the same local paths during import. The browser build cannot resolve real local file paths, so this option is desktop/CLI only. Test a few tracks on a spare playlist or drive before importing a full collection. Check the first downbeat, key and hot-cue placement in Engine DJ; reanalysis in Engine DJ may replace key/tempo information. Variable-tempo grids are not exported.
+
+## CueIt native desktop (GPUI preview)
+
+The standalone package in `desktop/` offers a native track-preparation deck built with [GPUI Kit](https://gpui-kit.com/). It keeps the existing Tauri app, browser build and CLI available unchanged.
+
+```sh
+cargo run --locked --manifest-path desktop/Cargo.toml --release
+# Open with local tracks already queued, and optionally analyze them:
+cargo run --locked --manifest-path desktop/Cargo.toml --release -- --analyze-on-open "/path/to/track.wav"
+```
+
+Use a current stable Rust toolchain for the GPUI dependencies (the original application's toolchain guidance is separate). Install FFmpeg and make `ffmpeg` and `ffplay` available on PATH. Linux also needs the GPUI platform libraries (X11, fontconfig and a working Vulkan driver; the file chooser requires an XDG Desktop Portal).
+
+1. **Add files** or **Add folders**; a folder adds supported audio files directly inside it, not nested folders.
+2. Select **Analyze** for local DSP analysis, then select a track. The deck shows BPM, musical key, Camelot code, and waveform.
+3. Click the waveform or use **Jump** to move the playhead. **Play / Pause** previews the track. Use **Add cue at playhead** or **Remove** to edit the cues.
+4. Save **Export Engine DJ** as XML, then use the Engine DJ instructions above. This exports analyzed tracks only.
+
+This preview uses the existing DSP engine without neural model downloads. Session persistence, drag-and-drop, and other export formats remain in the existing desktop application or CLI; GPUI cue edits stay in the current session until exported.
