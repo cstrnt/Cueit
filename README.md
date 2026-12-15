@@ -188,3 +188,26 @@ Use a current stable Rust toolchain for the GPUI dependencies (the original appl
 4. Save **Export Engine DJ** as XML, then use the Engine DJ instructions above. This exports analyzed tracks only.
 
 This preview uses the existing DSP engine without neural model downloads. Session persistence, drag-and-drop, and other export formats remain in the existing desktop application or CLI; GPUI cue edits stay in the current session until exported.
+
+### Optional local neural cue timing (experimental)
+
+The GPUI deck uses DSP by default. **Beat This!** is an opt-in CPU runner for cue *placement*, not a model that recognizes drops or breakdowns. It proposes downbeats; CueIt still decides what sections to label using its existing DSP rules. Track key, BPM, waveform and the Engine DJ export grid are unchanged. This first version only accepts a plausible 4/4 grid. If the checkpoint, runtime, timing, or timeout check fails, the track gets its ordinary DSP cues; the deck shows why. Switching modes affects new analyses only and does not overwrite existing or manually edited cues.
+
+Install the [official Beat This! CLI](https://github.com/CPJKU/beat_this) in a separate Python environment. For example, on Linux x86-64 with Python 3.12:
+
+```sh
+python3.12 -m venv "$HOME/.local/share/cueit-beat-this"
+python="$HOME/.local/share/cueit-beat-this/bin/python"
+"$python" -m pip install --index-url https://download.pytorch.org/whl/cpu torch==2.8.0 torchaudio==2.8.0
+"$python" -m pip install beat-this==1.1.0 soundfile==0.13.1
+```
+
+On macOS, use the platform's [official PyTorch instructions](https://pytorch.org/get-started/locally/) to install the matching `torch` and `torchaudio` builds, then install the same Beat This and soundfile versions. The runner was verified with the Linux CPU stack above. Download [CPJKU's small0 checkpoint](https://cloud.cp.jku.at/public.php/dav/files/7ik4RrBKTS273gp/small0.ckpt) yourself (8.45 MB). The dependency stack is much larger than the checkpoint. CueIt checks SHA-256 `6074be2c4d490c5f6101fcc374a1ec72ae93456e23bb6019783b849f5dc7d47b`, then stages a private copy and never supplies a remote model URL or initiates a download. Use only a trusted local CLI executable.
+
+```sh
+export CUEIT_BEAT_THIS_BIN="$HOME/.local/share/cueit-beat-this/bin/beat_this"
+export CUEIT_BEAT_THIS_MODEL="/absolute/path/to/small0.ckpt"
+cargo run --locked --manifest-path desktop/Cargo.toml --release
+```
+
+Turn on **Beat This!** in the hot-cues panel before running **Analyze**. To opt in on startup for an explicit local track, pass `-- --neural-cues --analyze-on-open "/path/to/track.wav"` to the same Cargo command. A track's labels distinguish DSP timing, Beat This cue timing, and DSP fallback. Check drop alignment by ear; no improvement in cue quality is implied by a valid grid.
