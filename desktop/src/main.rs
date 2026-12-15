@@ -1,5 +1,9 @@
-use gpui_kit::{base::Disableable as _, prelude::FluentBuilder as _};
+use gpui_kit::{
+    base::{Disableable as _, Selectable as _},
+    prelude::FluentBuilder as _,
+};
 mod playback;
+mod suggestions;
 
 use cueit_core::{
     batch, exporters,
@@ -14,6 +18,7 @@ use gpui_kit::{
 };
 use playback::Transport;
 use std::{cell::Cell, path::Path, rc::Rc, sync::Arc, time::Duration};
+use suggestions::Lane;
 
 const BG: u32 = 0x101419;
 const PANEL: u32 = 0x171d24;
@@ -23,6 +28,7 @@ const DULL: u32 = 0x9caab7;
 const LINE: u32 = 0x2a3642;
 const TEAL: u32 = 0x62dfcf;
 const AMBER: u32 = 0xf6ab74;
+const VIOLET: u32 = 0xb7a7ff;
 
 #[derive(Default)]
 struct Deck {
@@ -36,6 +42,9 @@ struct Deck {
     player: Transport,
     playback_epoch: u64,
     analyze_on_import: bool,
+    suggest_on_analyze: bool,
+    suggestion_running: bool,
+    show_suggestions: bool,
     grid_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
 }
 
@@ -44,6 +53,7 @@ struct Entry {
     data: Option<TrackData>,
     peaks: Arc<Vec<(f32, f32)>>,
     error: Option<String>,
+    suggestions: Lane,
 }
 
 fn title(path: &str) -> String {
@@ -100,6 +110,7 @@ impl Deck {
                             data: None,
                             peaks: Arc::default(),
                             error: None,
+                            suggestions: Lane::Idle,
                         });
                         added += 1;
                     }
@@ -218,10 +229,85 @@ impl Deck {
                 deck.notice = format!("{ready} analyzed · {errors} failed");
                 deck.busy = false;
                 deck.total = 0;
+                if std::mem::take(&mut deck.suggest_on_analyze) && deck.queue.len() == 1 {
+                    deck.suggest(cx);
+                }
                 cx.notify();
             });
         })
         .detach();
+        cx.notify();
+    }
+
+    fn suggest(&mut self, cx: &mut Context<Self>) {
+        if self.suggestion_running || self.busy || self.picker_open {
+            return;
+        }
+        let Some(index) = self.current else { return };
+        let row = &mut self.queue[index];
+        let Some(track) = &row.data else { return };
+        if !row.suggestions.can_run() {
+            return;
+        }
+        let path = row.path.clone();
+        let duration = track.analysis.duration;
+        self.show_suggestions = true;
+        self.suggestion_running = true;
+        row.suggestions = Lane::Running;
+        self.notice = "Generating CUE-DETR proposals locally · hot cues untouched".into();
+        let path_for_worker = path.clone();
+        let task = cx.background_spawn(async move { suggestions::run(&path_for_worker, duration) });
+        cx.spawn(async move |entity, cx| {
+            let result = task.await;
+            let _ = entity.update(cx, |deck, cx| {
+                deck.suggestion_running = false;
+                if let Some(row) = deck.queue.get_mut(index) {
+                    if row.suggestions.finish_for(&row.path, &path, result) {
+                        deck.notice = if let Lane::Failed(_) = &row.suggestions {
+                            format!(
+                                "CUE-DETR unavailable for {} · hot cues unchanged",
+                                title(&path)
+                            )
+                        } else {
+                            format!(
+                                "{} · {} local proposals · review before accepting",
+                                title(&path),
+                                row.suggestions.pending().len()
+                            )
+                        };
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn review_suggestion(
+        &mut self,
+        track_index: usize,
+        seconds: f64,
+        accept: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if self.current != Some(track_index) {
+            return;
+        }
+        let Some(row) = self.queue.get_mut(track_index) else {
+            return;
+        };
+        if accept {
+            let Some(track) = row.data.as_mut() else {
+                return;
+            };
+            self.notice = match row.suggestions.accept(track, seconds) {
+                Ok(()) => format!("Accepted {} as a hot cue", timer(seconds)),
+                Err(error) => error.into(),
+            };
+        } else if row.suggestions.dismiss(seconds) {
+            self.notice = format!("Dismissed proposal at {}", timer(seconds));
+        }
         cx.notify();
     }
 
@@ -417,6 +503,10 @@ impl Render for Deck {
             current.map_or_else(|| "No track selected".into(), |entry| title(&entry.path));
         let peaks = current.map_or_else(Arc::default, |row| row.peaks.clone());
         let cues = current_data.map_or_else(Vec::new, |data| data.cues.clone());
+        let proposals = current.map_or(&[][..], |row| row.suggestions.pending());
+        let can_suggest = !blocked
+            && !self.suggestion_running
+            && current.is_some_and(|row| row.data.is_some() && row.suggestions.can_run());
         let metrics = current_data.map(|t| {
             (
                 format!("{:.1}", t.analysis.bpm),
@@ -428,6 +518,7 @@ impl Render for Deck {
         let wave_bounds = self.grid_bounds.clone();
         let wave_content = canvas(move |bounds, _, _| wave_bounds.set(Some(bounds)), {
             let cues = cues.clone();
+            let proposals = proposals.to_vec();
             move |bounds, _, window, _| {
                 let w: f32 = bounds.size.width.into();
                 let h: f32 = bounds.size.height.into();
@@ -479,6 +570,17 @@ impl Render for Deck {
                     let x = ((cue.time / duration) as f32 * w).clamp(0., (w - 2.).max(0.));
                     draw(window, x, 0., 2., h, AMBER);
                     draw(window, x, 0., 8., 4., AMBER);
+                }
+                // Pending candidates only occupy the bottom rail; accepted hot
+                // cue lines retain their own full-height layer.
+                if !proposals.is_empty() {
+                    draw(window, 0., h - 16., w, 16., 0x221f35);
+                    for proposal in &proposals {
+                        let x =
+                            ((proposal.seconds / duration) as f32 * w).clamp(0., (w - 2.).max(0.));
+                        draw(window, x, h - 16., 2., 16., VIOLET);
+                        draw(window, x, h - 16., 7., 2., VIOLET);
+                    }
                 }
                 let caret = ((cursor / duration) as f32 * w).clamp(0., (w - 2.).max(0.));
                 draw(window, caret, 0., 2., h, 0xf2f9fb);
@@ -656,7 +758,7 @@ impl Render for Deck {
         let visual = div()
             .id("waveform")
             .relative()
-            .h(px(230.))
+            .h(px(if self.show_suggestions { 172. } else { 230. }))
             .flex_shrink_0()
             .bg(rgb(INSET))
             .rounded_lg()
@@ -868,6 +970,167 @@ impl Render for Deck {
             );
         }
 
+        let mut proposal_panel = panel()
+            .p_4()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_3()
+                            .child(label("CUE-DETR PROPOSALS"))
+                            .child(
+                                div()
+                                    .text_color(rgb(VIOLET))
+                                    .child(mono(format!("{:02}", proposals.len()))),
+                            ),
+                    )
+                    .child(
+                        Button::new("run-detr")
+                            .outline()
+                            .label("Generate locally")
+                            .disabled(!can_suggest)
+                            .on_click(cx.listener(|deck, _, _, cx| deck.suggest(cx))),
+                    ),
+            )
+            .child(
+                div()
+                    .text_size(px(11.))
+                    .text_color(rgb(DULL))
+                    .child("Purple markers are proposals. Only accepted cues are exported."),
+            );
+        match current.map(|row| &row.suggestions) {
+            Some(Lane::Running) => {
+                proposal_panel = proposal_panel.child(label("Analyzing this track locally…"));
+            }
+            Some(Lane::Failed(error)) => {
+                proposal_panel = proposal_panel.child(
+                    div()
+                        .text_size(px(12.))
+                        .text_color(rgb(AMBER))
+                        .child(error.clone()),
+                );
+            }
+            Some(Lane::Ready(rows)) if rows.is_empty() => {
+                proposal_panel =
+                    proposal_panel.child(label("No pending proposals for this track."));
+            }
+            _ if current_data.is_none() => {
+                proposal_panel =
+                    proposal_panel.child(label("Analyze a track before generating proposals."));
+            }
+            _ => (),
+        }
+        if let Some((track_index, data)) = self.current.zip(current_data) {
+            for (i, proposal) in proposals.iter().enumerate() {
+                let seconds = proposal.seconds;
+                let accept = suggestions::check_accept(data, seconds);
+                let detail = accept.err().unwrap_or("Unlabeled proposal");
+                proposal_panel = proposal_panel.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .bg(rgb(INSET))
+                        .rounded_md()
+                        .border_1()
+                        .border_color(rgb(LINE))
+                        .px_3()
+                        .py_1()
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .flex_1()
+                                .min_w_0()
+                                .child(div().text_color(rgb(VIOLET)).child(mono(timer(seconds))))
+                                .child(
+                                    div()
+                                        .text_size(px(10.))
+                                        .text_ellipsis()
+                                        .text_color(rgb(DULL))
+                                        .child(detail),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .text_color(rgb(DULL))
+                                .child(mono(format!("Rel. {:.2}", proposal.score))),
+                        )
+                        .child(
+                            Button::new(("jump-proposal", i))
+                                .outline()
+                                .label("Jump")
+                                .on_click(cx.listener(move |deck, _, _, cx| {
+                                    if deck.current == Some(track_index) {
+                                        deck.seek(seconds, cx);
+                                    }
+                                })),
+                        )
+                        .child(
+                            Button::new(("accept-proposal", i))
+                                .primary()
+                                .label("Accept")
+                                .disabled(accept.is_err())
+                                .on_click(cx.listener(move |deck, _, _, cx| {
+                                    deck.review_suggestion(track_index, seconds, true, cx)
+                                })),
+                        )
+                        .child(
+                            Button::new(("dismiss-proposal", i))
+                                .outline()
+                                .label("Dismiss")
+                                .on_click(cx.listener(move |deck, _, _, cx| {
+                                    deck.review_suggestion(track_index, seconds, false, cx)
+                                })),
+                        ),
+                );
+            }
+        }
+        let inspector = div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .flex_shrink_0()
+            .child(
+                div()
+                    .flex()
+                    .gap_2()
+                    .child(
+                        Button::new("hot-cues-panel")
+                            .outline()
+                            .selected(!self.show_suggestions)
+                            .label("Hot cues")
+                            .on_click(cx.listener(|deck, _, _, cx| {
+                                deck.show_suggestions = false;
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        Button::new("cue-detr-panel")
+                            .outline()
+                            .selected(self.show_suggestions)
+                            .label("CUE-DETR")
+                            .on_click(cx.listener(|deck, _, _, cx| {
+                                deck.show_suggestions = true;
+                                cx.notify();
+                            })),
+                    ),
+            )
+            .child(if self.show_suggestions {
+                proposal_panel.into_any_element()
+            } else {
+                cue_panel.into_any_element()
+            });
+
         let notice = if self.notice.is_empty() {
             "Ready · No audio uploaded".to_owned()
         } else {
@@ -899,7 +1162,7 @@ impl Render for Deck {
                             .overflow_y_scroll()
                             .gap_4()
                             .child(top_deck)
-                            .child(cue_panel),
+                            .child(inspector),
                     ),
             )
             .child(
@@ -935,11 +1198,14 @@ fn main() {
     let mut tracks = Vec::new();
     let mut analyze_on_import = false;
     let mut positional = false;
+    let mut suggest_on_open = false;
     for arg in std::env::args().skip(1) {
         if !positional && arg == "--" {
             positional = true;
         } else if !positional && arg == "--analyze-on-open" {
             analyze_on_import = true;
+        } else if !positional && arg == "--suggest-on-open" {
+            suggest_on_open = true;
         } else {
             tracks.push(arg);
         }
@@ -970,6 +1236,10 @@ fn main() {
                 cx.new(move |cx| {
                     let mut deck = Deck {
                         analyze_on_import: analyze_on_import && !tracks.is_empty(),
+                        suggest_on_analyze: suggest_on_open
+                            && analyze_on_import
+                            && tracks.len() == 1,
+                        show_suggestions: suggest_on_open && analyze_on_import && tracks.len() == 1,
                         ..Default::default()
                     };
                     if !tracks.is_empty() {
@@ -1013,5 +1283,52 @@ mod tests {
     fn renders_readable_transport_time() {
         assert_eq!(timer(70.5), "01:10.500");
         assert_eq!(timer(-2.), "00:00.000");
+    }
+    #[test]
+    fn only_accepted_proposals_ever_reach_engine_xml() {
+        use super::{Cue, Entry, Lane, exporters, output_tracks};
+        use crate::suggestions::Suggestion;
+        let dir = tempfile::tempdir().unwrap();
+        let audio = dir.path().join("test.wav");
+        std::fs::write(&audio, b"fixture file").unwrap();
+        let original = Cue::new("Manual cue", 12.0, "#FF0000");
+        let mut queue = [Entry {
+            path: audio.to_string_lossy().into(),
+            data: Some(TrackData {
+                path: audio.to_string_lossy().into(),
+                analysis: AnalysisResult {
+                    duration: 30.,
+                    ..Default::default()
+                },
+                cues: vec![original.clone()],
+            }),
+            peaks: Default::default(),
+            error: None,
+            suggestions: Lane::Ready(vec![
+                Suggestion {
+                    seconds: 2.,
+                    score: 0.96,
+                },
+                Suggestion {
+                    seconds: 5.,
+                    score: 0.99,
+                },
+            ]),
+        }];
+        let output = dir.path().join("out.xml");
+        exporters::export_engine_dj(&output_tracks(&queue), &output).unwrap();
+        let before = std::fs::read_to_string(&output).unwrap();
+        assert!(before.contains("Manual cue"));
+        assert!(!before.contains("CUE-DETR cue"));
+        assert!(queue[0].suggestions.dismiss(5.));
+        let row = &mut queue[0];
+        row.suggestions
+            .accept(row.data.as_mut().unwrap(), 2.)
+            .unwrap();
+        assert_eq!(row.data.as_ref().unwrap().cues[0], original);
+        exporters::export_engine_dj(&output_tracks(&queue), &output).unwrap();
+        let after = std::fs::read_to_string(&output).unwrap();
+        assert!(after.contains("Name=\"CUE-DETR cue\" Type=\"0\" Start=\"2.000\" Num=\"1\""));
+        assert!(!after.contains("Start=\"5.000\""));
     }
 }

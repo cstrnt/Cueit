@@ -188,3 +188,29 @@ Use a current stable Rust toolchain for the GPUI dependencies (the original appl
 4. Save **Export Engine DJ** as XML, then use the Engine DJ instructions above. This exports analyzed tracks only.
 
 This preview uses the existing DSP engine without neural model downloads. Session persistence, drag-and-drop, and other export formats remain in the existing desktop application or CLI; GPUI cue edits stay in the current session until exported.
+
+### Optional CUE-DETR suggestion lane
+
+CUE-DETR is a separate, local experimental second opinion for already analyzed tracks, not a replacement for the existing DSP hot cues. Choose **CUE-DETR → Generate locally** in the inspector. Purple markers and rows are unlabelled proposals: **Jump** to audition using the transport, **Accept** to append one hot cue, or **Dismiss** to remove a proposal. Nothing enters your Engine DJ export until you accept it. Existing hot cues keep their names and slots; a proposal within 350 ms of an existing hot cue or beyond the eight-pad limit cannot be accepted. Near-duplicate proposals and points less than 250 ms from the end are filtered. The displayed `Rel.` score is normalized within the track, not a probability that a cue is correct.
+
+The GPUI build does not install Python, bundle weights, or download anything when you generate proposals. Use a trusted local Python installation and the checked assets. Below is a reproducible Linux x86-64 CPU setup (Python 3.12); on macOS, get the matching `torch` / `torchvision` builds via [PyTorch's official installation instructions](https://pytorch.org/get-started/locally/) instead of the Linux CPU index. Continue with the same project dependencies.
+
+```sh
+root="$HOME/.local/share/cueit-cue-detr"
+mkdir -p "$root/assets/model" "$root/assets/processor"
+python3.12 -m venv "$root/venv"
+"$root/venv/bin/python" -m pip install --index-url https://download.pytorch.org/whl/cpu torch==2.8.0 torchvision==0.23.0
+"$root/venv/bin/python" -m pip install transformers==4.42.3 timm==1.0.7 librosa==0.10.2.post1 numpy==1.26.4 scipy==1.14.0 matplotlib==3.9.4 pillow==10.4.0 soundfile==0.13.1
+model=https://huggingface.co/disco-eth/cue-detr/resolve/caca89ab48f3187a98beb0fdf782e7f0626dcad2
+curl -fL "$model/config.json" -o "$root/assets/model/config.json"
+curl -fL "$model/model.safetensors" -o "$root/assets/model/model.safetensors"
+curl -fL https://huggingface.co/facebook/detr-resnet-50/resolve/1d5f47bd3bdd2c4bbfa585418ffe6da5028b4c0b/preprocessor_config.json -o "$root/assets/processor/preprocessor_config.json"
+
+export CUEIT_CUE_DETR_PYTHON="$root/venv/bin/python"
+export CUEIT_CUE_DETR_ASSETS="$root/assets"
+cargo run --locked --manifest-path desktop/Cargo.toml --release
+```
+
+The runner validates SHA-256 for all three files, uses `model.safetensors` only (~166 MB), invokes Hugging Face in offline mode with local paths, and blocks ordinary Python socket connections. It is not a security sandbox for an untrusted Python interpreter or native library. Inference uses only the local file; neither the audio nor the result is uploaded. Up to 15-minute tracks are supported, subject to a 120-second local CPU timeout. If setup is missing or inference fails, the existing DSP cues stay intact. The implementation is adapted from [ETH DISCO's CUE-DETR example](https://github.com/ETH-DISCO/cue-detr/tree/d0462856ed2f59a1fb65267cfbe87340a65ad1bb) under the included MIT license.
+
+For a quick local check on one explicit track, add `-- --analyze-on-open --suggest-on-open "/path/to/track.wav"` to the launch command. This only displays proposals, never accepts or exports them. CUE-DETR was trained on DJ cues and may suggest useful points or miss them; check each point by ear.
